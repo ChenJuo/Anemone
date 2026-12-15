@@ -1,0 +1,7 @@
+engine/signals.json
+*.log
+__pycache__/
+*.pyc
+.env
+config.local.json
+.DS_Store
