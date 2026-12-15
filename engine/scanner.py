@@ -6,7 +6,7 @@
 - 炸板次数(越少越稳) / 换手率分层(首板5-15%健康, 2-3板10-20%, >25%筹码不稳, 量化二板常>40%)
 - 板块梯队(同行业涨停>=3家形成梯队, 龙头空间大)
 """
-import json, os, urllib.request
+import json, os, re, time, urllib.request
 from collections import Counter
 from datetime import datetime, timedelta
 
@@ -24,7 +24,7 @@ def fetch(pool, date, sort="fbt:asc"):
     return (d.get("data") or {}).get("pool") or []
 
 
-def hithink_enrich(stocks, emotion):
+def hithink_enrich(stocks, emotion, extra=None):
     """同花顺官方API增强层: 涨停原因/热榜/龙虎榜/晋级统计。
     Key 从环境变量 HITHINK_API_KEY 读取(可选); 未配置或失败静默跳过,
     自动降级为东财主源。Key 绝不写进代码/仓库。"""
@@ -52,6 +52,13 @@ def hithink_enrich(stocks, emotion):
         s = by_code.get(it.get("ticker"))
         if s:
             s["hot_rank"] = it.get("rank")
+    if extra is not None:  # 保存同花顺热榜全量Top30(观察用)
+        extra["hot_list"] = [
+            {"rank": it.get("rank"), "code": it.get("ticker"),
+             "name": it.get("name"),
+             "heat": int(it["heat"]) if str(it.get("heat", "")).isdigit()
+                     else it.get("heat")}
+            for it in hot.get("item", [])[:30]]
     lhb = call("/api/a-share/special-data/dragon-tiger-list")
     emotion["lhb_date"] = lhb.get("trade_date")
     for it in lhb.get("stock_items", []):
@@ -102,6 +109,142 @@ def score_stock(s, sector_count):
     if hs > 25: tags.append("换手过热")
     if hs < 3 and lbc > 1: tags.append("缩量加速")
     return total, {k: round(v, 1) for k, v in parts.items()}, round(seal_pct, 2), tags
+
+
+INDEX_SECIDS = [("1.000001", "000001"), ("0.399001", "399001"),
+                ("0.399006", "399006"), ("1.000688", "000688"),
+                ("0.899050", "899050"), ("1.000300", "000300")]
+
+
+def fetch_indices():
+    """东财push2实时指数; 失败降级空列表+说明, 不编造。"""
+    secids = ",".join(s for s, _ in INDEX_SECIDS)
+    d, last_err = None, None
+    for host in ("push2.eastmoney.com", "82.push2.eastmoney.com",
+                 "push2.eastmoney.com"):
+        url = (f"https://{host}/api/qt/ulist.np/get?ut={UT}&fltt=2"
+               f"&secids={secids}&fields=f2,f3,f4,f12,f14")
+        try:
+            req = urllib.request.Request(
+                url, headers={**HDR,
+                              "Referer": "https://quote.eastmoney.com/"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                d = json.loads(r.read())
+            break
+        except Exception as e:  # 主站间歇断连, 换备用节点重试
+            last_err = e
+            time.sleep(2)
+    try:
+        if d is None:
+            raise last_err
+        diff = {x.get("f12"): x for x in (d.get("data") or {}).get("diff") or []}
+        out = []
+        for _, code in INDEX_SECIDS:
+            x = diff.get(code)
+            if x and isinstance(x.get("f2"), (int, float)):
+                out.append({"name": x.get("f14"), "code": code,
+                            "price": x["f2"], "pct": x.get("f3"),
+                            "change": x.get("f4")})
+        if not out:
+            return [], "指数接口返回为空,本轮无指数数据"
+        return out, None
+    except Exception as e:
+        return [], f"指数接口不可用({type(e).__name__}),本轮无指数数据"
+
+
+def split_reason(reason):
+    if not reason:
+        return []
+    return [t.strip() for t in re.split(r"[+＋、/，,;；|]", str(reason))
+            if len(t.strip()) >= 2]
+
+
+def hot_topics_of(stocks):
+    """热点题材聚合: 涨停原因关键词拆分计数Top15。"""
+    count, codes = Counter(), {}
+    for s in stocks:
+        for t in set(split_reason(s.get("reason"))):
+            count[t] += 1
+            codes.setdefault(t, [])
+            if s["code"] not in codes[t] and len(codes[t]) < 5:
+                codes[t].append(s["code"])
+    return ([{"topic": t, "count": c, "codes": codes[t]}
+             for t, c in count.most_common(15)], count)
+
+
+# 信号评分指数权重(研究模型,未验证收益): 技术面60% + 消息面25% + 资金面15%
+# 技术面=龙头评分score映射; 消息面=涨停原因/题材热度/热榜排名;
+# 资金面=龙虎榜净买/封单强度。无增强数据时消息/资金面取中性分。
+SIGNAL_WEIGHTS = {"技术": 0.60, "消息": 0.25, "资金": 0.15}
+
+
+def compute_signal(stocks, topic_count):
+    for s in stocks:
+        tech = s["score"]
+        topics = split_reason(s.get("reason"))
+        has_reason, hot_rank = bool(topics), s.get("hot_rank")
+        if not has_reason and not hot_rank:
+            msg = 50.0  # 无增强数据: 消息面中性分
+        else:
+            msg = 40.0
+            if has_reason:
+                msg += 20
+                heat = max((topic_count.get(t, 0) for t in topics), default=0)
+                msg += min(heat, 10) / 10 * 20
+            if hot_rank:
+                msg += 20 if hot_rank <= 10 else 15 if hot_rank <= 30 \
+                    else 8 if hot_rank <= 100 else 3
+            msg = min(msg, 100.0)
+        seal = s.get("seal_pct", 0)
+        fund = 60 if seal >= 3 else 50 if seal >= 1.5 else 38 if seal >= 0.5 else 25
+        lhb = s.get("lhb_net_yi")
+        if lhb is None:
+            fund += 20  # 无龙虎榜数据: 该项中性分(满分40取半)
+        elif lhb >= 0:
+            fund += min(lhb, 2) / 2 * 40
+        else:
+            fund += max(lhb, -2) / 2 * 20
+        fund = max(0.0, min(fund, 100.0))
+        parts = {"技术": round(tech * SIGNAL_WEIGHTS["技术"], 1),
+                 "消息": round(msg * SIGNAL_WEIGHTS["消息"], 1),
+                 "资金": round(fund * SIGNAL_WEIGHTS["资金"], 1)}
+        s["signal_parts"] = parts
+        s["signal_score"] = round(sum(parts.values()), 1)
+        covered = sum([has_reason, bool(hot_rank), lhb is not None])
+        s["data_completeness"] = ("完整" if covered == 3 else
+                                  "部分" if covered else "无增强(中性分)")
+
+
+def build_pools(stocks, prev_pools, prev_signal, now_str):
+    """观察池分层(研究模型,未验证收益,仅监控观察)。"""
+    def item(s, risk):
+        prev_same = (prev_pools.get(pool_name) or {}).get(s["code"]) or {}
+        prev_sig = prev_signal.get(s["code"])
+        return {"code": s["code"], "name": s["name"], "lbc": s["lbc"],
+                "score": s["score"], "signal_score": s["signal_score"],
+                "sector": s["sector"], "reason": s.get("reason"),
+                "in_time": prev_same.get("in_time") or now_str,
+                "score_delta": (round(s["signal_score"] - prev_sig, 1)
+                                if prev_sig is not None else None),
+                "risk_note": risk}
+    pools = {}
+    strong = [s for s in stocks
+              if s["signal_score"] >= 75 or s["score"] >= 70]
+    strong_codes = {s["code"] for s in strong}
+    watch = [s for s in stocks if 60 <= s["signal_score"] < 75
+             and s["code"] not in strong_codes]
+    ambush = [s for s in stocks if s["code"] not in strong_codes
+              and 1 <= s["lbc"] <= 2 and s["first_seal"] <= "10:00:00"
+              and s["seal_pct"] >= 1.5 and s["sector_zt"] >= 3
+              and 3 <= s["turnover"] <= 20 and s["breaks"] <= 1]
+    for pool_name, members, risk in [
+            ("strong", strong, "强势层观察:注意炸板与次日溢价衰减风险"),
+            ("watch", watch, "观察层:信号评分指数中段,等待确认"),
+            ("ambush", ambush,
+             "龙头预埋伏候选:预埋伏失败率天然高,仅观察验证")]:
+        members.sort(key=lambda x: -x["signal_score"])
+        pools[pool_name] = [item(s, risk) for s in members]
+    return pools
 
 
 def main():
@@ -161,27 +304,81 @@ def main():
         "zb_pool": [{"code": s["c"], "name": s["n"], "pct": round(s.get("zdp", 0), 2),
                      "breaks": s.get("zbc", 0), "sector": s.get("hybk", "")} for s in zb[:20]],
     }
+    extra = {}
     try:
-        hithink_enrich(stocks, out["emotion"])
+        hithink_enrich(stocks, out["emotion"], extra)
     except Exception as e:
         out["emotion"]["source"] = f"东财涨停池(同花顺增强失败:{type(e).__name__})"
-    # 事件: 与上次对比新晋高分/最高板变化
+    # 指数/热点题材/热榜/资讯(资讯接口实测不可用,以涨停原因+热榜聚合替代,不编造)
+    out["indices"], indices_note = fetch_indices()
+    if indices_note:
+        out["indices_note"] = indices_note
+    out["hot_topics"], topic_count = hot_topics_of(stocks)
+    out["hot_list"] = extra.get("hot_list", [])
+    out["news"] = []
+    out["news_note"] = "同花顺资讯接口不可用,以涨停原因+热榜聚合替代"
+    # 信号评分指数(研究模型,未验证收益,仅监控观察,不构成投资建议)
+    compute_signal(stocks, topic_count)
+    out["signal_index"] = {"weights": SIGNAL_WEIGHTS,
+                           "note": "研究模型未验证收益,仅监控观察"}
+    # 上一轮对比: 观察池in_time/score_delta与事件
     prev_path = os.path.join(BASE, "signals.json")
-    events = []
+    prev, prev_pools, prev_signal = {}, {}, {}
     if os.path.exists(prev_path):
         try:
             prev = json.load(open(prev_path))
-            prev_codes = {s["code"] for s in prev.get("leaders", []) if s["score"] >= 70}
-            for s in stocks:
-                if s["score"] >= 70 and s["code"] not in prev_codes:
-                    events.append(f"龙头信号 {s['name']}({s['code']}) {s['lbc']}连板 评分{s['score']} {s['sector']}")
+            for pname, members in (prev.get("pools") or {}).items():
+                prev_pools[pname] = {m["code"]: m for m in members}
+            prev_signal = {s["code"]: s["signal_score"]
+                           for s in prev.get("all_zt", [])
+                           if s.get("signal_score") is not None}
         except Exception:
-            pass
-    out["events"] = events[:5]
+            prev = {}
+    out["pools"] = build_pools(stocks, prev_pools, prev_signal,
+                               out["time"])
+    # 事件: 新晋strong/信号评分指数跳变/最高连板变化/预埋伏候选新晋
+    events = []
+    if prev:
+        prev_max = (prev.get("emotion") or {}).get("max_lbc")
+        if prev_max is not None and prev_max != max_lbc:
+            events.append(f"最高连板变化 {prev_max}板->{max_lbc}板")
+        if "strong" in prev_pools:
+            prev_strong = set(prev_pools["strong"])
+        else:  # 旧版无观察池: 以旧高分名单为代理,避免首轮误报
+            prev_strong = {s["code"] for s in prev.get("leaders", [])
+                           if s.get("score", 0) >= 70}
+        for m in out["pools"]["strong"]:
+            if m["code"] not in prev_strong:
+                events.append(
+                    f"观察池强势层新晋 {m['name']}({m['code']}) {m['lbc']}连板 "
+                    f"信号评分指数{m['signal_score']} {m['sector']}")
+        for s in stocks:
+            old = prev_signal.get(s["code"])
+            if old is not None and abs(s["signal_score"] - old) >= 10:
+                events.append(
+                    f"信号评分指数跳变 {s['name']}({s['code']}) "
+                    f"{old}->{s['signal_score']}")
+        if "ambush" in prev_pools:
+            prev_ambush = set(prev_pools["ambush"])
+            for m in out["pools"]["ambush"]:
+                if m["code"] not in prev_ambush:
+                    events.append(
+                        f"龙头预埋伏候选新晋 {m['name']}({m['code']}) "
+                        f"{m['lbc']}连板 {m['sector']}"
+                        f"(预埋伏失败率天然高,仅观察)")
+    out["events"] = events[:8]
+    out["model_note"] = "研究模型未验证收益,仅监控观察,不构成投资建议"
     json.dump(out, open(prev_path, "w"), ensure_ascii=False, indent=1)
     print(json.dumps({"date": date, "zt": len(zt), "dt": len(dt), "zb": len(zb),
-                      "cycle": cycle, "max_lbc": max_lbc, "events": events,
-                      "top": [(s["name"], s["lbc"], s["score"]) for s in stocks[:5]]},
+                      "cycle": cycle, "max_lbc": max_lbc, "events": out["events"],
+                      "indices": [(i["name"], i["price"], i["pct"])
+                                  for i in out["indices"]],
+                      "hot_list": len(out["hot_list"]),
+                      "hot_topics": [(t["topic"], t["count"])
+                                     for t in out["hot_topics"][:5]],
+                      "pools": {k: len(v) for k, v in out["pools"].items()},
+                      "top": [(s["name"], s["lbc"], s["score"],
+                               s["signal_score"]) for s in stocks[:5]]},
                      ensure_ascii=False))
 
 
